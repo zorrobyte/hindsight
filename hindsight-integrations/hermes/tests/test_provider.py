@@ -435,6 +435,8 @@ def test_context_mode_hides_tools_tools_mode_skips_recall(provider):
         "hindsight_retain",
         "hindsight_recall",
         "hindsight_reflect",
+        "hindsight_correct",
+        "hindsight_forget",
         "hindsight_search_pages",
         "hindsight_read_page",
         "hindsight_list_pages",
@@ -959,7 +961,9 @@ def test_prompt_does_not_promise_injected_memories_when_auto_recall_is_off(provi
 def test_prompt_tells_the_model_to_store_corrections(provider, config):
     """#5373: the model was never told what to do when a memory is wrong, so it rarely stored a fix."""
     instance, _ = provider(config)
-    assert "store the correction with hindsight_retain" in instance.system_prompt_block()
+    prompt = instance.system_prompt_block()
+    assert "hindsight_correct when you know what is true now" in prompt
+    assert "check it first" in prompt
 
 
 def test_reconnect_closes_the_client_it_replaces(provider, monkeypatch):

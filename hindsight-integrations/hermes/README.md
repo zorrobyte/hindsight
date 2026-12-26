@@ -486,14 +486,34 @@ Available in `hybrid` and `tools` memory modes:
 | `hindsight_retain` | Store information with auto entity extraction; supports optional per-call `tags` |
 | `hindsight_recall` | Multi-strategy search (semantic + entity graph) |
 | `hindsight_reflect` | Cross-memory synthesis (LLM-powered) |
+| `hindsight_correct` | Replace a wrong fact: saves what is true now, then retires every stored copy of the old one |
+| `hindsight_forget` | Retire a fact with nothing in its place |
 | `hindsight_search_pages` | Find pages about a topic: one line per page with name, id and opening text (`page_tools`) |
 | `hindsight_read_page` | Read one page in full (`page_tools`) |
 | `hindsight_list_pages` | Every page and folder by name and id (`page_tools`) |
 | `hindsight_create_page` | Create a page from a name and a question, only when the user asks (`page_create_tool`, off by default) |
 
-The model is told to fix wrong memories: when the user says a memory is wrong or out of date, or the
-model finds one is, it stores the correction with `hindsight_retain` (what memory said, what is true
-now, and why). The newer fact then replaces the old one when Hindsight rebuilds its observations.
+### Correcting memory
+
+The model is told to keep memory true: it checks claims that can be checked and says so when the user is mistaken,
+and takes the user's word for facts about their own life, fixing them in the same turn.
+
+- **Finding.** The tools look for the source facts behind what was said, also behind a summary. Hermes' model decides
+  which of them state the wrong claim (auxiliary task `hindsight_corrections`; set another model for it under
+  `auxiliary.hindsight_corrections` in `config.yaml`). When it is unsure, the fact stays.
+- **Retiring.** A fact is invalidated, not deleted: it can be restored from the control plane. A fact that also says
+  something else is edited down to the rest.
+- **Order.** The new fact is saved first, with the tags of the facts it replaces. If that fails, the old one stays.
+- **No comebacks.** Hindsight reads a growing conversation again and can form a retired fact anew. Corrections are kept
+  in `$HERMES_HOME/hindsight/corrections.json` (owner-only), and re-formed copies are retired in the background. Only
+  facts read from the same source documents or from Hermes chats are touched, so what another client saves later stays.
+  When the user states the old fact as true again, the correction ends.
+- **Built-in memory.** What a `memory` tool edit shows to be wrong is retired here too, also with
+  `mirror_builtin_memory` off. The other way round, the tool result names the `MEMORY.md` and `USER.md` entries that may
+  still say it and asks the model to fix them: Hermes has no way for a provider to edit them.
+- **Server down.** The correction is kept on disk and applied when the server is back.
+
+Only the primary bank is changed.
 
 ## Environment Variables
 

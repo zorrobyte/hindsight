@@ -42,6 +42,7 @@ from pydantic import BaseModel, ValidationError, field_validator
 from tools.registry import tool_error
 from utils import read_json_or_empty
 
+from .corrections import CORRECT_SCHEMA, CORRECTION_GUIDANCE, FORGET_SCHEMA, CorrectionsMixin
 from .embedded import (
     _CLIENT_MODULES,
     _LOCAL_RUNTIME_MODULES,
@@ -955,13 +956,9 @@ _TOOL_GUIDANCE = (
     "Use session_search only when you need verbatim transcripts or "
     "exact wording from a specific conversation."
 )
-# A wrong memory left alone is served again next session; a stated correction outranks it.
-_RETAIN_GUIDANCE = (
-    " Use hindsight_retain to store facts."
-    " When the user says a memory is wrong or out of date, or you find it is, store the correction"
-    " with hindsight_retain: what memory said, what is true now, and why (e.g. 'User moved from"
-    " Porto to Lisbon; Porto is no longer their city')."
-)
+# A wrong memory left alone is served again next session. A note that names the old value teaches it
+# once more, so corrections go through their own tools.
+_RETAIN_GUIDANCE = " Use hindsight_retain to store facts." + CORRECTION_GUIDANCE
 _CONTEXT_NOTE = "Relevant memories are automatically injected into context."
 _SYSTEM_PROMPT_TAILS = {
     "context": _CONTEXT_NOTE,
@@ -987,7 +984,7 @@ def _session_never_stored(exc: Exception) -> bool:
 _TOOL_RESULT_SEND_TIMEOUT_S = 2.0
 
 
-class HindsightMemoryProvider(MemoryProvider):
+class HindsightMemoryProvider(CorrectionsMixin, MemoryProvider):
     """Hindsight long-term memory with knowledge graph and multi-strategy retrieval."""
 
     # Each server-side op status poll is a round trip — coarser than the 0.05s queue poll.
@@ -1037,6 +1034,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._writer_thread: threading.Thread | None = None
         self._sync_thread = None  # legacy alias external callers may join; points at the writer
         self._shutting_down = threading.Event()
+        self._init_corrections()
         self._atexit_registered = False
         self._retain_tags: List[str] = []
         self._tags: list[str] | None = None
@@ -2152,6 +2150,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # Also with auto_retain off: these saves were made while it was on, and the user saw them done.
         if not self._writes_disabled:
             self._resend_unsent_retains()
+            self._resume_corrections()
 
     def _build_write_bank_ids(self) -> list[str]:
         """The deduped, ordered set of banks this provider writes to (and
@@ -2668,7 +2667,7 @@ class HindsightMemoryProvider(MemoryProvider):
             kept = [r for r in bank_results if getattr(r, "text", None) not in seen]
             results.extend(kept)
             seen.update(text for r in kept if (text := getattr(r, "text", None)))
-        return results
+        return self._with_corrections(results)
 
     def _reflect(self, query: str) -> str | None:
         kwargs: Dict[str, Any] = {"bank_id": self._bank_id, "query": query, "budget": self._reflect_budget}
@@ -2680,7 +2679,7 @@ class HindsightMemoryProvider(MemoryProvider):
             if _bank_not_written_yet(exc):
                 return None
             raise
-        return resp.text
+        return self._correction_notes(resp.text)
 
     def _do_recall(self, query: str) -> tuple[str, int]:
         """One recall/reflect for *query* (background prefetch and ``recall_sync`` paths)
@@ -2788,6 +2787,7 @@ class HindsightMemoryProvider(MemoryProvider):
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         """The prompt goes into the session as soon as the turn starts, so the live session's heads-up check
         runs while the agent reads it; a thought it writes reaches the agent on a later tool result or turn."""
+        self._corrections_turn_start(message)
         link = self._session() if self._thoughts else None
         if link is None or not message:
             return
@@ -3136,6 +3136,7 @@ class HindsightMemoryProvider(MemoryProvider):
         then only checks)."""
         if session_id:
             self._session_id = str(session_id).strip()
+        self._corrections_turn_end(user_content)
         # An older Hermes sends no transcript: the two strings are the turn.
         transcript = messages or [
             {"role": "user", "content": user_content or ""},
@@ -3227,7 +3228,11 @@ class HindsightMemoryProvider(MemoryProvider):
     def on_memory_write(self, action: str, target: str, content: str, metadata: Dict[str, Any] | None = None) -> None:
         """Retain built-in memory adds and replaces (``target``: memory | user) on the writer
         thread, so an entry the agent later prunes from the size-capped file stays in the bank.
-        Removals are not retained."""
+        Removals are not retained. What an edit or a removal shows to be wrong is retired from the bank too,
+        whether or not entries are mirrored."""
+        self._note_builtin_edit(action, content, metadata)
+        if action in ("add", "replace"):
+            self._note_statement(content)
         if (
             action not in ("add", "replace")
             or not content
@@ -3284,6 +3289,8 @@ class HindsightMemoryProvider(MemoryProvider):
         schemas = (
             [RECALL_SCHEMA, REFLECT_SCHEMA] if self._writes_disabled else [RETAIN_SCHEMA, RECALL_SCHEMA, REFLECT_SCHEMA]
         )
+        if not self._writes_disabled:
+            schemas += [CORRECT_SCHEMA, FORGET_SCHEMA]
         if self._page_tools:
             schemas += [SEARCH_PAGES_SCHEMA, READ_PAGE_SCHEMA, LIST_PAGES_SCHEMA]
         if self._page_create_tool and not self._writes_disabled:
@@ -3319,6 +3326,7 @@ class HindsightMemoryProvider(MemoryProvider):
 
         self._write_to_banks(list(self._write_bank_ids), _write)
         logger.debug("Tool hindsight_retain: success")
+        self._note_statement(content)
         # An async retain is only accepted here; the memory is searchable once the server processes it.
         return "Memory queued for storage." if self._retain_async else "Memory stored successfully."
 
@@ -3370,7 +3378,7 @@ class HindsightMemoryProvider(MemoryProvider):
             timeout=self._tool_timeout(),
         )
         # The body opens with its own title, so it goes out as-is (a "# name" line doubled it).
-        return (page.body or "").strip() or f"Page {page.name} is not built yet."
+        return self._correction_notes((page.body or "").strip()) or f"Page {page.name} is not built yet."
 
     def _tool_list_pages(self, args: dict) -> str:
         def _tree(client: Any) -> Any:
@@ -3414,6 +3422,8 @@ class HindsightMemoryProvider(MemoryProvider):
     # tool name -> (required args, handler, user-facing failure prefix)
     _TOOL_HANDLERS = {
         "hindsight_retain": (("content",), _tool_retain, "Failed to store memory"),
+        "hindsight_correct": (("wrong", "right"), CorrectionsMixin._tool_correct, "Failed to correct memory"),
+        "hindsight_forget": (("what",), CorrectionsMixin._tool_forget, "Failed to forget"),
         "hindsight_recall": (("query",), _tool_recall, "Failed to search memory"),
         "hindsight_reflect": (("query",), _tool_reflect, "Failed to reflect"),
         "hindsight_search_pages": (("query",), _tool_search_pages, "Failed to search pages"),
@@ -3663,6 +3673,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # A chat that ended mid-turn must not keep claiming tool results for its session id.
         with _live_providers_lock:
             _live_providers.discard(self)
+        self._stop_corrections()
         # Ship turns still waiting for the retain_every_n_turns cadence. Skipped on a
         # cadence boundary: overwrite mode keeps every turn buffered, all already sent.
         if self._turn_counter % self._retain_every_n_turns:
